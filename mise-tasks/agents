@@ -16,7 +16,7 @@ command -v rustup >/dev/null || { echo "agents: rustup is not on PATH; install i
 installed="$(rustup target list --installed)"
 for arch in "${arches[@]}"; do
   target="$arch-unknown-linux-musl"
-  printf '%s\n' "$installed" | grep -qx "$target" ||
+  grep -qx "$target" <<<"$installed" ||
     { echo "agents: Rust's $target target is not installed: run mise run setup (or rustup target add $target), or pass --only for the others" >&2; exit 1; }
 done
 # Ghostty's source from an earlier build, so a new target needn't fetch it.
