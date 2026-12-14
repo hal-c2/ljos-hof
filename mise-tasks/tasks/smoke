@@ -83,8 +83,11 @@ for f in $(find mise-tasks -type f | sort); do
   grep -q '^#MISE description=' "$f" || problems="$problems no #MISE description;"
   grep -q '^set -euo pipefail' "$f" || problems="$problems no 'set -euo pipefail';"
   [ -x "$f" ] || problems="$problems not executable, so mise does not see it;"
-  if command -v shellcheck >/dev/null 2>&1 && ! shellcheck -x -S warning "$f" >/dev/null 2>&1; then
+  # The findings go to the log too: a CI runner's shellcheck can be newer
+  # than the one this was written against, and only its output says why.
+  if command -v shellcheck >/dev/null 2>&1 && ! sc_out="$(shellcheck -x -S warning "$f" 2>&1)"; then
     problems="$problems shellcheck -S warning fails (run: shellcheck -x -S warning $f);"
+    printf '%s\n' "$sc_out" >&2
   fi
   if [ -n "$problems" ]; then
     echo "tasks:smoke: $f:$problems" >&2
