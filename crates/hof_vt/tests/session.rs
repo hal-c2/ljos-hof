@@ -240,6 +240,21 @@ fn scrollback_and_the_view() {
     assert!(session.text().contains("line 0\nline 1"));
 }
 
+// The scrollback is counted in lines: libghostty-vt's own default limit of
+// 10 000 bytes would keep only a page of history, fewer lines the wider the
+// terminal.
+#[test]
+fn scrollback_keeps_its_lines_whatever_the_width() {
+    for cols in [80, 200] {
+        let (session, _) = detached(cols, 16);
+        for i in 0..3000 {
+            session.feed(format!("line {i}\r\n").as_bytes());
+        }
+        // Every line printed, and the empty one the cursor sits on.
+        assert_eq!(session.scrollbar().total, 3001, "{cols} columns");
+    }
+}
+
 #[test]
 fn title_and_shell_integration() {
     let (session, _) = detached(20, 3);
