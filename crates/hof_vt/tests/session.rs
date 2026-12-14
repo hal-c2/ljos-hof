@@ -298,6 +298,31 @@ fn snapshot_restores_into_a_fresh_session() {
     assert_eq!(a.cursor, b.cursor);
 }
 
+// A remote snapshot goes in one frame: when the whole scrollback does not
+// fit, it brings the screen and the newest history that does.
+#[test]
+fn a_snapshot_within_a_size_keeps_the_screen_and_the_newest_history() {
+    let (session, _) = detached(40, 4);
+    for i in 0..2000 {
+        session.feed(format!("\x1b[3{}mline {i}\x1b[0m\r\n", i % 8).as_bytes());
+    }
+    session.feed(b"last");
+    let whole = session.snapshot().unwrap();
+    let max = whole.len() / 4;
+    let (cut, ()) = session.snapshot_within(max, || ()).unwrap();
+    assert!(cut.len() <= max, "{} > {max}", cut.len());
+
+    let (restored, _) = detached(40, 4);
+    restored.feed(&cut);
+    assert_eq!(restored.screen_text(), session.screen_text());
+    let history = restored.text();
+    assert!(history.contains("line 1996\nline 1997"), "{history}");
+    assert!(!history.contains("line 0\n"));
+
+    let (all, ()) = session.snapshot_within(whole.len(), || ()).unwrap();
+    assert_eq!(all, whole);
+}
+
 #[test]
 fn synchronized_output_holds_the_wake() {
     let (session, wakes) = detached(10, 2);
