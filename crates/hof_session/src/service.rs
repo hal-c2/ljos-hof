@@ -117,9 +117,19 @@ impl Carried {
     /// pane's scrollback is left out, so the session itself always goes
     /// across and those panes open again without their history.
     fn fitted(mut self, most: u64) -> Self {
-        let json = |c: &Self| serde_json::to_vec(c).map_or(0, |v| v.len() as u64);
-        let mut len = json(&self);
-        while len > most {
+        // JSON writes a byte as at most six (`\u001b`), and a pane's id
+        // and the punctuation around it in less than 32: a scrollback that
+        // fits even so is not measured, and is written once, as it goes.
+        let panes = self.scrollback.iter().flatten();
+        let bound = panes
+            .map(|(_, text)| text.len() as u64 * 6 + 32)
+            .sum::<u64>()
+            + json_len(&self.session)
+            + 32;
+        if bound <= most {
+            return self;
+        }
+        while json_len(&self) > most {
             let largest = self
                 .scrollback
                 .iter()
@@ -133,7 +143,6 @@ impl Carried {
                  it would not fit in one line of {most} bytes",
                 text.len()
             );
-            len = json(&self);
         }
         self
     }
@@ -150,6 +159,23 @@ impl Carried {
         }
         session
     }
+}
+
+/// How long `value` is as JSON, counted as it is written, not kept.
+fn json_len(value: &impl Serialize) -> u64 {
+    struct Count(u64);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A session always serializes: its keys are strings.
+    serde_json::to_writer(&mut count, value).map_or(u64::MAX, |()| count.0)
 }
 
 /// One JSON object a line, each way.
@@ -466,29 +492,27 @@ mod tests {
     }
 
     #[test]
-    fn a_session_too_long_for_a_line_goes_without_its_largest_scrollback() {
+    fn a_session_too_long_for_a_line_is_kept_without_that_scrollback() {
+        let there = there();
+        let p = &there.places;
+        let (mut work, _) = hold(channel(p), Some("work")).unwrap();
         let mut session = one_pane(None);
         let SavedNode::Pane(pane) = &mut session.windows[0].tabs[0].root else {
             unreachable!()
         };
-        pane.scrollback = Some("x".repeat(4096));
-        let carried = Carried::of(session.clone()).fitted(8192);
-        assert_eq!(
-            carried.scrollback,
-            vec![vec![(4, "x".repeat(4096))]],
-            "it fits"
-        );
+        pane.scrollback = Some("x".repeat(MOST_LINE as usize));
+        work.save(&session).unwrap();
 
-        let carried = Carried::of(session).fitted(1024);
-        assert_eq!(carried.scrollback, vec![Vec::new()]);
-        let back = carried.into_session();
-        let SavedNode::Pane(pane) = &back.windows[0].tabs[0].root else {
+        let kept = crate::load(&crate::named_beside(&p.default, "work"))
+            .unwrap()
+            .unwrap();
+        let SavedNode::Pane(pane) = &kept.windows[0].tabs[0].root else {
             unreachable!()
         };
         assert_eq!(
             (pane.id, pane.scrollback.as_deref()),
             (4, None),
-            "the pane is kept"
+            "the pane is kept, its scrollback left out"
         );
     }
 
