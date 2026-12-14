@@ -30,6 +30,10 @@ pub const SERVICE: &str = "sessions";
 /// The longest line either end reads: a session with its scrollback.
 const MOST_LINE: u64 = 64 << 20;
 
+/// Room on a line for what is sent beside a [`Carried`]: the answer's
+/// name and the JSON around it.
+const LINE_BESIDE: u64 = 64 << 10;
+
 /// Where the sessions are kept, and their locks.
 #[derive(Clone, Debug)]
 pub struct Places {
@@ -106,6 +110,57 @@ impl Carried {
             session,
             scrollback,
         }
+        .fitted(MOST_LINE - LINE_BESIDE)
+    }
+
+    /// In at most `most` bytes of JSON: while it is longer, the largest
+    /// pane's scrollback is left out, so the session itself always goes
+    /// across and those panes open again without their history.
+    fn fitted(mut self, most: u64) -> Self {
+        // JSON writes a byte as at most six (`\u001b`), and a pane's id
+        // and the punctuation around it in less than 32: a scrollback that
+        // fits even so is not measured, and is written once, as it goes.
+        let panes = self.scrollback.iter().flatten();
+        let bound = panes
+            .map(|(_, text)| text.len() as u64 * 6 + 32)
+            .sum::<u64>()
+            + json_len(&self.session)
+            + 32;
+        if bound <= most {
+            return self;
+        }
+        // Measured once, then less each pane left out: measuring all of it
+        // again after each would write the history kept that many times.
+        let mut length = json_len(&self);
+        while length > most {
+            let Some((id, text, saved)) = self.without_largest() else {
+                break;
+            };
+            length -= saved;
+            eprintln!(
+                "hof: pane {id}'s scrollback ({} bytes) was left out of the session sent: \
+                 it would not fit in one line of {most} bytes",
+                text.len()
+            );
+        }
+        self
+    }
+
+    /// Leaves out the largest pane's scrollback: its pane's id, the
+    /// scrollback, and how many bytes shorter that makes the JSON.
+    fn without_largest(&mut self) -> Option<(u32, String, u64)> {
+        let (w, i) = self
+            .scrollback
+            .iter()
+            .enumerate()
+            .flat_map(|(w, panes)| panes.iter().enumerate().map(move |(i, p)| (w, i, p)))
+            .max_by_key(|(_, _, (_, text))| text.len())
+            .map(|(w, i, _)| (w, i))?;
+        let panes = &mut self.scrollback[w];
+        let (id, text) = panes.remove(i);
+        // `[id,"text"]`, and the comma that parted it from a pane beside it.
+        let saved = json_len(&(id, &text)) + u64::from(!panes.is_empty());
+        Some((id, text, saved))
     }
 
     fn into_session(self) -> Session {
@@ -120,6 +175,23 @@ impl Carried {
         }
         session
     }
+}
+
+/// How long `value` is as JSON, counted as it is written, not kept.
+fn json_len(value: &impl Serialize) -> u64 {
+    struct Count(u64);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A session always serializes: its keys are strings.
+    serde_json::to_writer(&mut count, value).map_or(u64::MAX, |()| count.0)
 }
 
 /// One JSON object a line, each way.
@@ -433,6 +505,80 @@ mod tests {
         assert_eq!(work.name, "work", "the last saved, free");
         work.forget().unwrap();
         assert!(list(channel(p)).unwrap().is_empty(), "forgotten there");
+    }
+
+    #[test]
+    fn a_session_too_long_for_a_line_is_kept_without_that_scrollback() {
+        let there = there();
+        let p = &there.places;
+        let (mut work, _) = hold(channel(p), Some("work")).unwrap();
+        let mut session = one_pane(None);
+        let SavedNode::Pane(pane) = &mut session.windows[0].tabs[0].root else {
+            unreachable!()
+        };
+        pane.scrollback = Some("x".repeat(MOST_LINE as usize));
+        work.save(&session).unwrap();
+
+        let kept = crate::load(&crate::named_beside(&p.default, "work"))
+            .unwrap()
+            .unwrap();
+        let SavedNode::Pane(pane) = &kept.windows[0].tabs[0].root else {
+            unreachable!()
+        };
+        assert_eq!(
+            (pane.id, pane.scrollback.as_deref()),
+            (4, None),
+            "the pane is kept, its scrollback left out"
+        );
+    }
+
+    #[test]
+    fn a_pane_left_out_shortens_the_json_by_what_it_took() {
+        let mut carried = Carried {
+            session: one_pane(None),
+            scrollback: vec![
+                vec![
+                    (4, "seen\r\n".into()),
+                    (7, "\u{1b}[1m\"bold\"\\ \t tab\r\n".repeat(40)),
+                    (12, "þú ✓ 🦀\n".repeat(30)),
+                ],
+                vec![],
+                vec![(4_000_000_000, "\u{0}\u{7f}".repeat(50))],
+                vec![(9, String::new()), (10, "a".repeat(200))],
+            ],
+        };
+        let mut length = json_len(&carried);
+        let mut ids = Vec::new();
+        while let Some((id, _, saved)) = carried.without_largest() {
+            length -= saved;
+            assert_eq!(length, json_len(&carried), "after pane {id}");
+            ids.push(id);
+        }
+        assert_eq!(ids, [7, 12, 10, 4_000_000_000, 4, 9], "largest first");
+        assert!(carried.scrollback.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_session_is_fitted_to_the_byte_by_leaving_out_the_largest() {
+        let carried = || Carried {
+            session: one_pane(None),
+            scrollback: vec![
+                vec![(1, "\u{1b}".repeat(100)), (2, "b".repeat(300))],
+                vec![(3, "\"".repeat(200)), (4, "d".repeat(10))],
+            ],
+        };
+        // Exactly as long as it is with panes 2 and 3 left out: a byte
+        // counted too many would leave out pane 1 as well.
+        let mut expected = carried();
+        expected.scrollback[0].remove(1);
+        expected.scrollback[1].remove(0);
+        let most = json_len(&expected);
+        let fitted = carried().fitted(most);
+        assert_eq!(fitted.scrollback, expected.scrollback);
+        assert_eq!(json_len(&fitted), most);
+        // A byte less, and pane 1 is left out too.
+        let fitted = carried().fitted(most - 1);
+        assert_eq!(fitted.scrollback, [vec![], vec![(4, "d".repeat(10))]]);
     }
 
     #[test]

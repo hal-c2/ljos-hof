@@ -1028,23 +1028,65 @@ impl Session {
     /// lock the output is parsed under: no output comes in between, so
     /// what a tap counted in `also` is exactly what the snapshot shows.
     pub fn snapshot_with<R>(&self, also: impl FnOnce() -> R) -> Result<(Vec<u8>, R), Error> {
+        self.snapshot_within(usize::MAX, also)
+    }
+
+    /// [`Session::snapshot_with`] in at most `max` bytes: when the whole
+    /// scrollback does not fit, the screen and as much of the newest
+    /// history as does. A screen too large by itself comes as its text and
+    /// where the cursor is, without colours, links or modes; when even that
+    /// does not fit, empty: replayed, a blank screen the output after it
+    /// draws on.
+    pub fn snapshot_within<R>(
+        &self,
+        max: usize,
+        also: impl FnOnce() -> R,
+    ) -> Result<(Vec<u8>, R), Error> {
         let vt = self.shared.lock();
         let also = also();
-        let options = FormatterOptions::new()
-            .with_format(Format::Vt)
-            .with_palette(true)
-            .with_modes(true)
-            .with_scrolling_region(true)
-            .with_tabstops(true)
-            .with_pwd(true)
-            .with_keyboard(true)
-            .with_cursor(true)
-            .with_style(true)
-            .with_hyperlink(true)
-            .with_protection(true)
-            .with_kitty_keyboard(true)
-            .with_charsets(true);
-        Ok((format(&vt.term, options)?, also))
+        let term = &vt.term;
+        let bytes = format(term, snapshot_options())?;
+        if bytes.len() <= max {
+            return Ok((bytes, also));
+        }
+        let total = term.scrollbar()?.total;
+        let history = total.saturating_sub(u64::from(term.rows()?));
+        let end = term.grid_ref(Point::Screen(PointCoordinate {
+            x: term.cols()?.saturating_sub(1),
+            y: u32::try_from(total.saturating_sub(1)).unwrap_or(u32::MAX),
+        }))?;
+        let mut keep = history / 2;
+        loop {
+            let start = term.grid_ref(Point::Screen(PointCoordinate {
+                x: 0,
+                y: u32::try_from(history - keep).unwrap_or(u32::MAX),
+            }))?;
+            let newest = Selection::new(start, end.clone(), false);
+            let bytes = format(term, snapshot_options().with_selection(&newest))?;
+            if bytes.len() <= max {
+                return Ok((bytes, also));
+            }
+            if keep == 0 {
+                let plain = FormatterOptions::new()
+                    .with_format(Format::Plain)
+                    .with_selection(&newest);
+                let text = format(term, plain)?;
+                let mut bytes = Vec::with_capacity(text.len() + 16);
+                for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+                    if i > 0 {
+                        bytes.extend_from_slice(b"\r\n");
+                    }
+                    bytes.extend_from_slice(line);
+                }
+                let (x, y) = (term.cursor_x()?, term.cursor_y()?);
+                bytes.extend_from_slice(format!("\x1b[{};{}H", y + 1, x + 1).as_bytes());
+                if bytes.len() > max {
+                    bytes.clear();
+                }
+                return Ok((bytes, also));
+            }
+            keep /= 2;
+        }
     }
 
     /// Run something against libghostty's terminal directly, for what this
@@ -1150,6 +1192,25 @@ fn span<'t>(
         b.end()
     };
     Some(Selection::new(start, end, false))
+}
+
+/// What a snapshot carries: everything a fresh session needs to be the
+/// same terminal.
+fn snapshot_options<'t, 's>() -> FormatterOptions<'t, 's> {
+    FormatterOptions::new()
+        .with_format(Format::Vt)
+        .with_palette(true)
+        .with_modes(true)
+        .with_scrolling_region(true)
+        .with_tabstops(true)
+        .with_pwd(true)
+        .with_keyboard(true)
+        .with_cursor(true)
+        .with_style(true)
+        .with_hyperlink(true)
+        .with_protection(true)
+        .with_kitty_keyboard(true)
+        .with_charsets(true)
 }
 
 fn format(term: &Terminal<'_, '_>, options: FormatterOptions<'_, '_>) -> Result<Vec<u8>, Error> {

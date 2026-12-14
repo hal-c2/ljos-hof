@@ -926,9 +926,10 @@ fn catch_up(id: PaneId, pane: &Pane, sent: &mut Sent, out: &mut Vec<u8>) {
         // Missed more than is kept, or has a stream that is not this one:
         // the screen as it is stands for all of it.
         Resume::Lost | Resume::Ahead => {
+            // In one frame the client takes, the message's own fields beside.
             let snapshot = pane
                 .session
-                .snapshot_with(|| lock(&pane.stream).backlog.end());
+                .snapshot_within(wire::MAX_FRAME - 1024, || lock(&pane.stream).backlog.end());
             if let Ok((bytes, at)) = snapshot {
                 Message::Snapshot {
                     pane: id,

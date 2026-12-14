@@ -201,6 +201,9 @@ impl Vt {
     ) -> Result<Self, Error> {
         let size = size.clamped();
         let mut term = Terminal::new(size.cols, size.rows)?;
+        // The scrollback is counted in lines only: libghostty-vt's default
+        // byte limit (10 000 bytes) keeps no more than a page of history.
+        term.set_scrollback_max_bytes(None)?;
         term.set_scrollback_max_lines(Some(scrollback))?;
         term.set_terminfo_name(term_name)?;
         term.resize(size.cols, size.rows, size.cell_width, size.cell_height)?;

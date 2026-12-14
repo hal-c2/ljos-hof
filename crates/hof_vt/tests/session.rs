@@ -240,6 +240,21 @@ fn scrollback_and_the_view() {
     assert!(session.text().contains("line 0\nline 1"));
 }
 
+// The scrollback is counted in lines: libghostty-vt's own default limit of
+// 10 000 bytes would keep only a page of history, fewer lines the wider the
+// terminal.
+#[test]
+fn scrollback_keeps_its_lines_whatever_the_width() {
+    for cols in [80, 200] {
+        let (session, _) = detached(cols, 16);
+        for i in 0..3000 {
+            session.feed(format!("line {i}\r\n").as_bytes());
+        }
+        // Every line printed, and the empty one the cursor sits on.
+        assert_eq!(session.scrollbar().total, 3001, "{cols} columns");
+    }
+}
+
 #[test]
 fn title_and_shell_integration() {
     let (session, _) = detached(20, 3);
@@ -281,6 +296,80 @@ fn snapshot_restores_into_a_fresh_session() {
     assert_eq!(line_text(&a, 0), line_text(&b, 0));
     assert_eq!(a.lines[0].cells[0].fg, b.lines[0].cells[0].fg);
     assert_eq!(a.cursor, b.cursor);
+}
+
+/// That `restored` has `session`'s cursor, and keys and pastes as it does
+/// with application cursor keys and bracketed paste on.
+fn same_cursor_and_modes(session: &Session, restored: &Session) {
+    let (mut a, mut b) = (Grid::new().unwrap(), Grid::new().unwrap());
+    a.update(session).unwrap();
+    b.update(restored).unwrap();
+    assert_eq!(a.cursor, b.cursor, "the cursor");
+    for s in [session, restored] {
+        s.key(&KeyInput::press(Key::ArrowUp)).unwrap();
+        assert_eq!(s.take_input(), b"\x1bOA", "application cursor keys");
+        s.paste("echo hi\n", false).unwrap();
+        assert_eq!(
+            s.take_input(),
+            b"\x1b[200~echo hi\n\x1b[201~",
+            "bracketed paste"
+        );
+    }
+}
+
+// A remote snapshot goes in one frame: when the whole scrollback does not
+// fit, it brings the screen and the newest history that does.
+#[test]
+fn a_snapshot_within_a_size_keeps_the_screen_and_the_newest_history() {
+    let (session, _) = detached(40, 4);
+    for i in 0..2000 {
+        session.feed(format!("\x1b[3{}mline {i}\x1b[0m\r\n", i % 8).as_bytes());
+    }
+    // Application cursor keys, bracketed paste, and the cursor off the
+    // last line's end.
+    session.feed(b"\x1b[?1h\x1b[?2004hlast\x1b[2;7H");
+    let whole = session.snapshot().unwrap();
+    let max = whole.len() / 4;
+    let (cut, ()) = session.snapshot_within(max, || ()).unwrap();
+    assert!(cut.len() <= max, "{} > {max}", cut.len());
+
+    let (restored, _) = detached(40, 4);
+    restored.feed(&cut);
+    assert_eq!(restored.screen_text(), session.screen_text());
+    let history = restored.text();
+    assert!(history.contains("line 1996\nline 1997"), "{history}");
+    assert!(!history.contains("line 0\n"));
+    same_cursor_and_modes(&session, &restored);
+
+    let (all, ()) = session.snapshot_within(whole.len(), || ()).unwrap();
+    assert_eq!(all, whole);
+}
+
+// The screen alone can be larger than a frame: the agent takes any size.
+#[test]
+fn a_snapshot_of_a_screen_too_large_goes_plain_then_empty() {
+    let (session, _) = detached(80, 4);
+    for row in 0..4 {
+        for col in 0..80 {
+            let colour = (row * 80 + col) % 200;
+            session.feed(format!("\x1b[38;5;{colour};48;5;{}mx", 255 - colour).as_bytes());
+        }
+    }
+    session.feed(b"\x1b[3;9H");
+    let (styled, ()) = session.snapshot_within(usize::MAX, || ()).unwrap();
+    let (plain, ()) = session.snapshot_within(styled.len() / 2, || ()).unwrap();
+    assert!(plain.len() <= styled.len() / 2, "{} bytes", plain.len());
+    let (restored, _) = detached(80, 4);
+    restored.feed(&plain);
+    assert_eq!(restored.screen_text(), session.screen_text());
+    let (mut a, mut b) = (Grid::new().unwrap(), Grid::new().unwrap());
+    a.update(&session).unwrap();
+    b.update(&restored).unwrap();
+    assert_eq!(a.cursor, b.cursor, "the cursor");
+    assert_ne!(a.lines[0].cells[0].fg, b.lines[0].cells[0].fg, "no colours");
+
+    let (none, ()) = session.snapshot_within(16, || ()).unwrap();
+    assert!(none.is_empty());
 }
 
 #[test]
