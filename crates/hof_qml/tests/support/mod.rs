@@ -77,6 +77,18 @@ pub struct Shown {
 /// A terminal running `script` on `host`, or attaching to its pane
 /// `pane`.
 pub fn shown(host: &str, script: &str, pane: i32) -> Shown {
+    shown_after(host, script, pane, |_, _| {})
+}
+
+/// As `shown`, with `before` run on the terminal before its program
+/// starts: what the program meets at once, such as a permission it is
+/// asked for, has to be in place by then.
+pub fn shown_after(
+    host: &str,
+    script: &str,
+    pane: i32,
+    before: impl FnOnce(&Engine, ObjectId),
+) -> Shown {
     let engine = ljos::engine();
     register(&engine);
     let mut window = TestWindow::new(&engine, 400.0, 200.0);
@@ -90,6 +102,7 @@ pub fn shown(host: &str, script: &str, pane: i32) -> Shown {
     engine.set(t, Terminal::ARGUMENTS, args).unwrap();
     engine.set(t, Item::WIDTH, 400.0).unwrap();
     engine.set(t, Item::HEIGHT, 200.0).unwrap();
+    before(&engine, t);
     window.show(t).unwrap();
     window.settle().unwrap();
     Shown { engine, window, t }
