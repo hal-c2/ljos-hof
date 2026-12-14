@@ -20,7 +20,9 @@ if [ "${usage_dry_run:-false}" = true ]; then
 fi
 # Before minutes of cargo install: agents fails at once on a missing target.
 if [ "${usage_agents:-false}" = true ]; then
-  installed="$(rustup target list --installed)"
+  # A missing or failing rustup reads as no targets, so the guidance below
+  # still prints instead of set -e stopping at the assignment.
+  installed="$(rustup target list --installed 2>/dev/null)" || installed=""
   for arch in x86_64 aarch64; do
     grep -qx "$arch-unknown-linux-musl" <<<"$installed" ||
       { echo "install: --agents needs Rust's $arch-unknown-linux-musl target: run mise run setup" >&2; exit 1; }
