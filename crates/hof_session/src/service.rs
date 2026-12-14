@@ -129,15 +129,14 @@ impl Carried {
         if bound <= most {
             return self;
         }
-        while json_len(&self) > most {
-            let largest = self
-                .scrollback
-                .iter()
-                .enumerate()
-                .flat_map(|(w, panes)| panes.iter().enumerate().map(move |(i, p)| (w, i, p)))
-                .max_by_key(|(_, _, (_, text))| text.len());
-            let Some((w, i, _)) = largest else { break };
-            let (id, text) = self.scrollback[w].remove(i);
+        // Measured once, then less each pane left out: measuring all of it
+        // again after each would write the history kept that many times.
+        let mut length = json_len(&self);
+        while length > most {
+            let Some((id, text, saved)) = self.without_largest() else {
+                break;
+            };
+            length -= saved;
             eprintln!(
                 "hof: pane {id}'s scrollback ({} bytes) was left out of the session sent: \
                  it would not fit in one line of {most} bytes",
@@ -145,6 +144,23 @@ impl Carried {
             );
         }
         self
+    }
+
+    /// Leaves out the largest pane's scrollback: its pane's id, the
+    /// scrollback, and how many bytes shorter that makes the JSON.
+    fn without_largest(&mut self) -> Option<(u32, String, u64)> {
+        let (w, i) = self
+            .scrollback
+            .iter()
+            .enumerate()
+            .flat_map(|(w, panes)| panes.iter().enumerate().map(move |(i, p)| (w, i, p)))
+            .max_by_key(|(_, _, (_, text))| text.len())
+            .map(|(w, i, _)| (w, i))?;
+        let panes = &mut self.scrollback[w];
+        let (id, text) = panes.remove(i);
+        // `[id,"text"]`, and the comma that parted it from a pane beside it.
+        let saved = json_len(&(id, &text)) + u64::from(!panes.is_empty());
+        Some((id, text, saved))
     }
 
     fn into_session(self) -> Session {
@@ -514,6 +530,55 @@ mod tests {
             (4, None),
             "the pane is kept, its scrollback left out"
         );
+    }
+
+    #[test]
+    fn a_pane_left_out_shortens_the_json_by_what_it_took() {
+        let mut carried = Carried {
+            session: one_pane(None),
+            scrollback: vec![
+                vec![
+                    (4, "seen\r\n".into()),
+                    (7, "\u{1b}[1m\"bold\"\\ \t tab\r\n".repeat(40)),
+                    (12, "þú ✓ 🦀\n".repeat(30)),
+                ],
+                vec![],
+                vec![(4_000_000_000, "\u{0}\u{7f}".repeat(50))],
+                vec![(9, String::new()), (10, "a".repeat(200))],
+            ],
+        };
+        let mut length = json_len(&carried);
+        let mut ids = Vec::new();
+        while let Some((id, _, saved)) = carried.without_largest() {
+            length -= saved;
+            assert_eq!(length, json_len(&carried), "after pane {id}");
+            ids.push(id);
+        }
+        assert_eq!(ids, [7, 12, 10, 4_000_000_000, 4, 9], "largest first");
+        assert!(carried.scrollback.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_session_is_fitted_to_the_byte_by_leaving_out_the_largest() {
+        let carried = || Carried {
+            session: one_pane(None),
+            scrollback: vec![
+                vec![(1, "\u{1b}".repeat(100)), (2, "b".repeat(300))],
+                vec![(3, "\"".repeat(200)), (4, "d".repeat(10))],
+            ],
+        };
+        // Exactly as long as it is with panes 2 and 3 left out: a byte
+        // counted too many would leave out pane 1 as well.
+        let mut expected = carried();
+        expected.scrollback[0].remove(1);
+        expected.scrollback[1].remove(0);
+        let most = json_len(&expected);
+        let fitted = carried().fitted(most);
+        assert_eq!(fitted.scrollback, expected.scrollback);
+        assert_eq!(json_len(&fitted), most);
+        // A byte less, and pane 1 is left out too.
+        let fitted = carried().fitted(most - 1);
+        assert_eq!(fitted.scrollback, [vec![], vec![(4, "d".repeat(10))]]);
     }
 
     #[test]
