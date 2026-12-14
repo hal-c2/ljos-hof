@@ -30,6 +30,10 @@ pub const SERVICE: &str = "sessions";
 /// The longest line either end reads: a session with its scrollback.
 const MOST_LINE: u64 = 64 << 20;
 
+/// Room on a line for what is sent beside a [`Carried`]: the answer's
+/// name and the JSON around it.
+const LINE_BESIDE: u64 = 64 << 10;
+
 /// Where the sessions are kept, and their locks.
 #[derive(Clone, Debug)]
 pub struct Places {
@@ -106,6 +110,32 @@ impl Carried {
             session,
             scrollback,
         }
+        .fitted(MOST_LINE - LINE_BESIDE)
+    }
+
+    /// In at most `most` bytes of JSON: while it is longer, the largest
+    /// pane's scrollback is left out, so the session itself always goes
+    /// across and those panes open again without their history.
+    fn fitted(mut self, most: u64) -> Self {
+        let json = |c: &Self| serde_json::to_vec(c).map_or(0, |v| v.len() as u64);
+        let mut len = json(&self);
+        while len > most {
+            let largest = self
+                .scrollback
+                .iter()
+                .enumerate()
+                .flat_map(|(w, panes)| panes.iter().enumerate().map(move |(i, p)| (w, i, p)))
+                .max_by_key(|(_, _, (_, text))| text.len());
+            let Some((w, i, _)) = largest else { break };
+            let (id, text) = self.scrollback[w].remove(i);
+            eprintln!(
+                "hof: pane {id}'s scrollback ({} bytes) was left out of the session sent: \
+                 it would not fit in one line of {most} bytes",
+                text.len()
+            );
+            len = json(&self);
+        }
+        self
     }
 
     fn into_session(self) -> Session {
@@ -433,6 +463,33 @@ mod tests {
         assert_eq!(work.name, "work", "the last saved, free");
         work.forget().unwrap();
         assert!(list(channel(p)).unwrap().is_empty(), "forgotten there");
+    }
+
+    #[test]
+    fn a_session_too_long_for_a_line_goes_without_its_largest_scrollback() {
+        let mut session = one_pane(None);
+        let SavedNode::Pane(pane) = &mut session.windows[0].tabs[0].root else {
+            unreachable!()
+        };
+        pane.scrollback = Some("x".repeat(4096));
+        let carried = Carried::of(session.clone()).fitted(8192);
+        assert_eq!(
+            carried.scrollback,
+            vec![vec![(4, "x".repeat(4096))]],
+            "it fits"
+        );
+
+        let carried = Carried::of(session).fitted(1024);
+        assert_eq!(carried.scrollback, vec![Vec::new()]);
+        let back = carried.into_session();
+        let SavedNode::Pane(pane) = &back.windows[0].tabs[0].root else {
+            unreachable!()
+        };
+        assert_eq!(
+            (pane.id, pane.scrollback.as_deref()),
+            (4, None),
+            "the pane is kept"
+        );
     }
 
     #[test]
