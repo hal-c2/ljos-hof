@@ -13,7 +13,9 @@ arches=(x86_64 aarch64)
 # Every target first, so a missing one fails before minutes of building
 # the others; a partial set would leave Hof unable to reach some machines.
 command -v rustup >/dev/null || { echo "agents: rustup is not on PATH; install it from https://rustup.rs" >&2; exit 1; }
-installed="$(rustup target list --installed)"
+# A rustup that fails (no toolchain, say) reads as no targets, so the
+# guidance below still prints instead of set -e stopping here.
+installed="$(rustup target list --installed 2>/dev/null)" || installed=""
 for arch in "${arches[@]}"; do
   target="$arch-unknown-linux-musl"
   grep -qx "$target" <<<"$installed" ||
