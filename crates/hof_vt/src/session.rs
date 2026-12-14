@@ -1031,10 +1031,12 @@ impl Session {
         self.snapshot_within(usize::MAX, also)
     }
 
-    /// [`Session::snapshot_with`] in at most `max` bytes where it can be:
-    /// when the whole scrollback does not fit, the screen and as much of
-    /// the newest history as does. Only a screen larger than `max` by
-    /// itself comes out larger.
+    /// [`Session::snapshot_with`] in at most `max` bytes: when the whole
+    /// scrollback does not fit, the screen and as much of the newest
+    /// history as does. A screen too large by itself comes as its text and
+    /// where the cursor is, without colours, links or modes; when even that
+    /// does not fit, empty: replayed, a blank screen the output after it
+    /// draws on.
     pub fn snapshot_within<R>(
         &self,
         max: usize,
@@ -1061,7 +1063,26 @@ impl Session {
             }))?;
             let newest = Selection::new(start, end.clone(), false);
             let bytes = format(term, snapshot_options().with_selection(&newest))?;
-            if bytes.len() <= max || keep == 0 {
+            if bytes.len() <= max {
+                return Ok((bytes, also));
+            }
+            if keep == 0 {
+                let plain = FormatterOptions::new()
+                    .with_format(Format::Plain)
+                    .with_selection(&newest);
+                let text = format(term, plain)?;
+                let mut bytes = Vec::with_capacity(text.len() + 16);
+                for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+                    if i > 0 {
+                        bytes.extend_from_slice(b"\r\n");
+                    }
+                    bytes.extend_from_slice(line);
+                }
+                let (x, y) = (term.cursor_x()?, term.cursor_y()?);
+                bytes.extend_from_slice(format!("\x1b[{};{}H", y + 1, x + 1).as_bytes());
+                if bytes.len() > max {
+                    bytes.clear();
+                }
                 return Ok((bytes, also));
             }
             keep /= 2;
