@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hof_qml::Terminal;
-use support::{PATIENCE, host, shown};
+use support::{PATIENCE, host, shown, shown_after};
 
 #[test]
 fn a_program_on_a_host_shows_here_and_takes_what_is_typed() {
@@ -112,19 +112,24 @@ fn a_program_on_a_host_reads_and_writes_the_clipboard_here() {
     let (_agent, _) = host("clipboard");
     // Raw, so the answer, with no newline, reaches it at once; the ESCs
     // taken out, so what it read shows as text.
-    let mut s = shown(
+    // The read is the program's first act, so the permission and the text
+    // are there before it starts: set after, the read can come first and
+    // wait on a question nobody answers.
+    let mut s = shown_after(
         "clipboard",
         "stty raw -echo; printf '\\033]52;c;?\\007'; head -c 13 | tr -d '\\033'; \
          printf ' \\033]52;c;bGrDs3M=\\007done'; read y",
         -1,
+        |engine, t| {
+            engine
+                .set(t, Terminal::CLIPBOARD_READ, "allow".to_owned())
+                .unwrap();
+            Platform::of(engine)
+                .clipboard()
+                .set_text(ClipboardMode::Clipboard, "hi")
+                .unwrap();
+        },
     );
-    s.engine
-        .set(s.t, Terminal::CLIPBOARD_READ, "allow".to_owned())
-        .unwrap();
-    Platform::of(&s.engine)
-        .clipboard()
-        .set_text(ClipboardMode::Clipboard, "hi")
-        .unwrap();
     s.until_text("]52;c;aGk=\\ done");
     assert_eq!(
         Platform::of(&s.engine)
